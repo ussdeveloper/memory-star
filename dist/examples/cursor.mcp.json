@@ -1,0 +1,41 @@
+{
+  "mcpServers": {
+    "memorystar": {
+      "type": "stdio",
+      "command": "YOUR_PROJECT/.memorystar/.venv/Scripts/python.exe",
+      "args": ["-u", "server.py"],
+      "cwd": "YOUR_PROJECT/.memorystar",
+      "env": {
+        "MEMORYSTAR_DATA_DIR": "YOUR_PROJECT/.memorystar/data",
+        "MEMORYSTAR_PROJECT_PATH": "${workspaceFolder}",
+        "MEMORYSTAR_CONTEXT_THRESHOLD": "0.85",
+        "MEMORYSTAR_WEBHOOK_ENABLED": "1",
+        "MEMORYSTAR_AUTO_SYNC": "1",
+        "MEMORYSTAR_AUTO_WATCH": "1",
+        "MEMORYSTAR_AUTO_WATCH_INTERVAL": "15",
+        "MEMORYSTAR_WEBHOOK_DEBOUNCE": "3",
+        "PYTHONUNBUFFERED": "1",
+        "MEMORYSTAR_UI_ENABLED": "1",
+        "MEMORYSTAR_UI_PORT": "7988",
+        "MEMORYSTAR_ENABLE_CORE": "1",
+        "MEMORYSTAR_ENABLE_ARCHIVE": "1",
+        "MEMORYSTAR_ENABLE_GRAPH": "1",
+        "MEMORYSTAR_ENABLE_LIST": "1",
+        "MEMORYSTAR_ENABLE_CONTEXT": "1",
+        "MEMORYSTAR_ENABLE_SCAN": "1",
+        "MEMORYSTAR_ENABLE_GIT": "1",
+        "MEMORYSTAR_ENABLE_FILE_STRUCTURE": "1",
+        "MEMORYSTAR_ENABLE_SYNC": "1",
+        "MEMORYSTAR_ENABLE_WATCHER": "1",
+        "MEMORYSTAR_ENABLE_ANALYTICS": "1",
+        "MEMORYSTAR_ENABLE_PROGRESS": "1",
+        "MEMORYSTAR_ENABLE_CHANGELOG": "1",
+        "MEMORYSTAR_ENABLE_TRENDS": "1",
+        "MEMORYSTAR_MAX_MEMORIES": "0",
+        "MEMORYSTAR_MAX_FILES_TRACKED": "0",
+        "MEMORYSTAR_MAX_CHANGELOG": "0",
+        "MEMORYSTAR_MAX_PROGRESS": "0"
+      }
+    }
+  }
+}

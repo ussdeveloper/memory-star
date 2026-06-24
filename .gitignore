@@ -1,0 +1,22 @@
+# MemoryStar data (auto-generated; dev repo runs from root, installs use .memorystar/data)
+data/
+memorystar_data/
+
+# Python__pycache__/
+*.py[cod]
+*.egg-info/
+# Distribution build outputs (sources under dist/ are tracked)
+dist/build/
+dist/dist/
+dist/MemoryStar-Setup.exe
+dist/MemoryStar-Windows.zip
+build/
+.venv/
+venv/
+
+# Environment
+.env
+
+# OS
+.DS_Store
+Thumbs.db

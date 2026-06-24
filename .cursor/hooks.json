@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": "${workspaceFolder}/.venv/Scripts/python.exe .cursor/hooks/memorystar-file-changed.py"
+      }
+    ],
+    "stop": [
+      {
+        "command": "${workspaceFolder}/.venv/Scripts/python.exe .cursor/hooks/memorystar-stop.py"
+      }
+    ]
+  }
+}

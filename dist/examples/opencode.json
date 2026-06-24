@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "memorystar": {
+      "type": "local",
+      "command": [
+        "YOUR_PROJECT/.memorystar/.venv/Scripts/python.exe",
+        "-u",
+        "YOUR_PROJECT/.memorystar/server.py"
+      ],
+      "enabled": true,
+      "environment": {
+        "MEMORYSTAR_DATA_DIR": "YOUR_PROJECT/.memorystar/data",
+        "MEMORYSTAR_PROJECT_PATH": "YOUR_PROJECT",
+        "MEMORYSTAR_CONTEXT_THRESHOLD": "0.85",
+        "MEMORYSTAR_WEBHOOK_ENABLED": "1",
+        "MEMORYSTAR_AUTO_SYNC": "1",
+        "MEMORYSTAR_AUTO_WATCH": "1",
+        "MEMORYSTAR_AUTO_WATCH_INTERVAL": "15",
+        "MEMORYSTAR_WEBHOOK_DEBOUNCE": "3",
+        "PYTHONUNBUFFERED": "1",
+        "MEMORYSTAR_UI_ENABLED": "1",
+        "MEMORYSTAR_UI_PORT": "7988"
+      }
+    }
+  }
+}
