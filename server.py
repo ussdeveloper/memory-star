@@ -18,6 +18,7 @@ Tools provided:
   - memory_context_check        Check context usage & auto-save summary if >=threshold
   - memory_scan_project         Scan codebase: detect languages, frameworks, directory tree
   - memory_git_history          Read recent git commit history from a repository
+  - memory_git_branch_status    Detect current git branch, branch switches & this branch's open tasks
   - memory_update_file_structure  Hash files, extract symbols, detect changes, store per-file descriptions
   - memory_get_file_info        Retrieve stored metadata & symbols for a single file
   - memory_list_files           List all tracked files with descriptions & filters
@@ -36,6 +37,8 @@ Tools provided:
   - memory_restore               Restore database from a timestamped backup
   - memory_list_backups          List available backup files in the backups/ directory
   - memory_suggest_scan          Analyze database gaps, recommend which scans to run
+  - memory_check_update          Check GitHub for a newer MemoryStar version (read-only)
+  - memory_update_memorystar     Update runtime code from GitHub (confirm required; never touches the DB)
 
 The database (SQLite + ChromaDB) is created automatically on first connection.
 
@@ -46,14 +49,23 @@ Author: Przemyslaw Lusina <usulaco.developer@gmail.com>
 import asyncio
 import json
 import logging
+import os
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
+# Force UTF-8 on stderr so non-ASCII log characters don't turn into mojibake
+# on the Windows console (cp1252), which surfaces as "?" in the IDE MCP log.
+try:
+    sys.stderr.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+except (AttributeError, ValueError):
+    pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
@@ -118,7 +130,7 @@ def _quota_exceeded(resource: str, max_count: int) -> str:
 def _schedule_on_http_loop(coro):
     """Schedule a coroutine on the HTTP server thread's event loop (thread-safe)."""
     if not _http_loop_ready.wait(timeout=15):
-        logger.warning("HTTP event loop not ready — cannot schedule background task.")
+        logger.warning("HTTP event loop not ready - cannot schedule background task.")
         return False
     if _http_loop is None:
         return False
@@ -645,7 +657,7 @@ def memory_scan_project(
         db.link(saved_ids[0], saved_ids[2], "parent_of")
 
     logger.info(
-        "Scanned project '%s': %d files, %d languages, %d signatures → %d memories saved",
+        "Scanned project '%s': %d files, %d languages, %d signatures -> %d memories saved",
         pname,
         analysis["total_files"],
         len(analysis["languages"]),
@@ -671,6 +683,50 @@ def memory_scan_project(
 # ===================================================================
 # GIT HISTORY TOOL
 # ===================================================================
+
+def _run_git(project_path: str, args: list[str], timeout: int = 10) -> Optional[str]:
+    """Run a git command in project_path; return stripped stdout or None on failure."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["git", "-C", project_path, *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def _run_git_branch(project_path: str) -> str:
+    """Current git branch name (empty if not a repo / detached / git missing)."""
+    name = _run_git(project_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if not name:
+        return ""
+    # Detached HEAD reports "HEAD"; fall back to short commit for a stable label.
+    if name == "HEAD":
+        short = _run_git(project_path, ["rev-parse", "--short", "HEAD"]) or ""
+        return f"(detached:{short})" if short else "(detached)"
+    return name
+
+
+def _run_git_head_commit(project_path: str) -> str:
+    """Short HEAD commit hash (empty if unavailable)."""
+    return _run_git(project_path, ["rev-parse", "--short", "HEAD"]) or ""
+
+
+def _resolve_branch_for(project_path: str = "") -> str:
+    """Best-effort current branch for a project path or MEMORYSTAR_PROJECT_PATH."""
+    root = _resolve_project_root(project_path)
+    if root is None or not (root / ".git").is_dir():
+        return ""
+    try:
+        return _run_git_branch(str(root))
+    except Exception:
+        return ""
+
 
 def _run_git_log(project_path: str, max_entries: int = 50, since: str = "") -> list[dict]:
     """Run `git log` in the given directory and return parsed entries."""
@@ -754,7 +810,7 @@ def memory_git_history(
         },
     )
 
-    logger.info("Git history for '%s': %d commits saved → %s", pname, len(commits), result["id"])
+    logger.info("Git history for '%s': %d commits saved -> %s", pname, len(commits), result["id"])
     return json.dumps(
         {
             "status": "saved",
@@ -765,6 +821,85 @@ def memory_git_history(
         ensure_ascii=False,
         indent=2,
     )
+
+
+def _branch_status_impl(project_path: str = "", project_name: str = "") -> dict:
+    """Detect the current git branch, record it, and surface this branch's open
+    tasks. Shared by the MCP tool, auto-bootstrap, and sync.
+
+    Returns a dict (never raises); status='disabled'/'not_git' when unavailable.
+    """
+    if not config.enable_git:
+        return {"status": "disabled", "reason": "git toolset disabled"}
+
+    root = _resolve_project_root(project_path)
+    if root is None:
+        return {"status": "no_project", "reason": "set MEMORYSTAR_PROJECT_PATH or pass project_path"}
+    if not (root / ".git").is_dir():
+        return {"status": "not_git", "project": project_name or root.name, "branch": ""}
+
+    pname = project_name or root.name
+    branch = _run_git_branch(str(root))
+    head = _run_git_head_commit(str(root))
+
+    state = db.branch_record(pname, branch, head)
+
+    open_tasks = []
+    if config.enable_progress and branch:
+        open_tasks = [
+            t for t in db.progress_list(pname, limit=100, branch=branch)
+            if t.get("status") in ("started", "in-progress", "blocked")
+        ]
+
+    result = {
+        "status": "ok",
+        "project": pname,
+        "branch": branch,
+        "head_commit": head,
+        "previous_branch": state["previous_branch"],
+        "switched": state["switched"],
+        "first_seen": state["first_seen"],
+        "open_tasks_on_branch": [
+            {"id": t["id"], "milestone": t["milestone"], "status": t["status"], "category": t["category"]}
+            for t in open_tasks
+        ],
+        "open_task_count": len(open_tasks),
+    }
+    if config.enable_progress:
+        result["open_by_branch"] = db.progress_branch_counts(pname, open_only=True)
+
+    if state["switched"]:
+        logger.info(
+            "Branch switch detected for '%s': %s -> %s (%d open tasks on new branch)",
+            pname, state["previous_branch"], branch, len(open_tasks),
+        )
+    return result
+
+
+@mcp.tool()
+def memory_git_branch_status(project_path: str = "", project_name: str = "") -> str:
+    """
+    Report the project's current git branch and make MemoryStar aware of branch
+    switches. Call this at the start of a session and after a checkout/branch
+    switch so task context stays aligned with the active branch.
+
+    What it does:
+      - Detects the current branch (and HEAD commit) of the repo.
+      - Compares against the last branch MemoryStar saw -> sets `switched: true`
+        on the first call after a checkout, reporting the `previous_branch`.
+      - Lists OPEN tasks (started/in-progress/blocked) recorded for THIS branch,
+        so you immediately see what was in flight here.
+      - Returns `open_by_branch`: open-task counts across every branch.
+
+    Args:
+        project_path: Absolute path to the git repo. Empty = MEMORYSTAR_PROJECT_PATH.
+        project_name: MemoryStar project name. Empty = repo folder name.
+
+    Returns:
+        JSON: {status, project, branch, head_commit, previous_branch, switched,
+               first_seen, open_tasks_on_branch:[...], open_task_count, open_by_branch:[...]}
+    """
+    return json.dumps(_branch_status_impl(project_path, project_name), ensure_ascii=False, indent=2)
 
 
 # ===================================================================
@@ -1360,12 +1495,16 @@ def memory_sync_project(
     fs_result = json.loads(fs_raw) if isinstance(fs_raw, str) else fs_raw
     results["steps"]["file_structure"] = fs_result
 
-    # Step 3: Git history
+    # Step 3: Git history + current branch awareness
     git_result = {}
     if (root / ".git").is_dir():
         logger.info("SYNC [%s] Step 3/3: pulling git history...", pname)
         git_raw = memory_git_history(str(root), pname, git_max_entries, git_since)
         git_result = json.loads(git_raw) if isinstance(git_raw, str) else git_raw
+        try:
+            results["steps"]["git_branch"] = _branch_status_impl(str(root), pname)
+        except Exception as e:
+            results["steps"]["git_branch"] = {"status": "error", "reason": str(e)}
     else:
         git_result = {"status": "skipped", "reason": "No .git directory found"}
     results["steps"]["git_history"] = git_result
@@ -1806,7 +1945,7 @@ async def background_file_watcher(root: Path, pname: str, poll_interval: float =
             total = len(changes["added"]) + len(changes["modified"]) + len(changes["deleted"])
             if total > 0:
                 logger.info(
-                    "Watcher [%s]: %d changes (+%d ~%d -%d) — processing...",
+                    "Watcher [%s]: %d changes (+%d ~%d -%d) -> processing...",
                     pname,
                     total,
                     len(changes["added"]),
@@ -1908,6 +2047,20 @@ async def _auto_bootstrap():
 
     pname = root.name
     logger.info("Auto-bootstrap for project '%s' at %s", pname, root)
+
+    # Record the current git branch up front so the agent is branch-aware from
+    # the first message (and any switch since last run is logged).
+    if config.enable_git and (root / ".git").is_dir():
+        try:
+            status = _branch_status_impl(str(root), pname)
+            if status.get("status") == "ok":
+                logger.info(
+                    "Branch awareness: '%s' on '%s' (%d open tasks)%s",
+                    pname, status.get("branch") or "?", status.get("open_task_count", 0),
+                    " [SWITCHED from %s]" % status.get("previous_branch") if status.get("switched") else "",
+                )
+        except Exception as e:
+            logger.warning("Branch detection failed for '%s': %s", pname, e)
 
     if config.auto_sync and config.enable_sync:
         loop = asyncio.get_event_loop()
@@ -2276,6 +2429,7 @@ def memory_track_progress(
     status: str = "in-progress",
     category: str = "general",
     description: str = "",
+    branch: str = "",
 ) -> str:
     """
     Record a progress milestone for a project. Use this to track task completion,
@@ -2283,6 +2437,10 @@ def memory_track_progress(
 
     Milestones flow through statuses: started -> in-progress -> completed (or blocked/abandoned).
     Use memory_get_progress to view the full progress history and trends.
+
+    Tasks are tied to a git branch so context survives branch switches. Pass an
+    explicit branch, leave empty to auto-detect the current branch, or pass "-"
+    to record a branch-agnostic task.
 
     Args:
         project_name: Project identifier in MemoryStar.
@@ -2292,6 +2450,8 @@ def memory_track_progress(
         category:     Type of work: "feature", "fix", "refactor", "docs", "test", "infra",
                       "general" (default).
         description:  Optional detailed description or notes about this milestone.
+        branch:       Git branch this task belongs to. Empty = auto-detect current
+                      branch from MEMORYSTAR_PROJECT_PATH. "-" = branch-agnostic.
 
     Returns:
         JSON with the created milestone entry including its ID for later updates.
@@ -2302,14 +2462,25 @@ def memory_track_progress(
     if status not in valid_statuses:
         return json.dumps({"error": f"Invalid status '{status}'. Use: {sorted(valid_statuses)}"}, ensure_ascii=False)
 
+    if branch == "-":
+        resolved_branch = ""
+    elif branch:
+        resolved_branch = branch
+    else:
+        resolved_branch = _resolve_branch_for()
+
     result = db.progress_add(
         project=project_name,
         milestone=milestone,
         status=status,
         category=category,
         description=description,
+        branch=resolved_branch,
     )
-    logger.info("Progress [%s]: '%s' -> %s (%s)", project_name, milestone, status, category)
+    logger.info(
+        "Progress [%s@%s]: '%s' -> %s (%s)",
+        project_name, resolved_branch or "-", milestone, status, category,
+    )
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 @mcp.tool()
@@ -2348,11 +2519,12 @@ def memory_get_progress(
     status: str = "",
     category: str = "",
     limit: int = 50,
+    branch: str = "",
 ) -> str:
     """
     View progress history and current milestones for a project. Supports
-    filtering by status and category. Returns milestones ordered by most
-    recently updated first.
+    filtering by status, category, and git branch. Returns milestones ordered
+    by most recently updated first.
 
     Use this to get an overview of what's been done and what's pending.
 
@@ -2363,16 +2535,36 @@ def memory_get_progress(
         category:     Optional filter: "feature", "fix", "refactor", "docs",
                       "test", "infra", "general". Empty = all categories.
         limit:        Maximum milestones to return (default 50).
+        branch:       Optional branch filter. Empty = all branches.
+                      "current" = auto-detect and filter to the active branch.
+                      "-" = only branch-agnostic tasks.
 
     Returns:
-        JSON with {milestones: [...], stats: {by_status, by_category}, total}.
+        JSON with {milestones: [...], stats: {by_status, by_category},
+        open_by_branch: [...], branch_filter, total}.
     """
     if not config.enable_progress:
         return _disabled("progress")
-    milestones = db.progress_list(project_name, status or None, category or None, limit)
+
+    if branch == "current":
+        branch_filter = _resolve_branch_for()
+    elif branch == "-":
+        branch_filter = ""
+    elif branch:
+        branch_filter = branch
+    else:
+        branch_filter = None
+
+    milestones = db.progress_list(project_name, status or None, category or None, limit, branch_filter)
     stats = db.progress_stats(project_name)
     return json.dumps(
-        {"milestones": milestones, "stats": stats, "total": len(milestones)},
+        {
+            "milestones": milestones,
+            "stats": stats,
+            "open_by_branch": db.progress_branch_counts(project_name, open_only=True),
+            "branch_filter": branch_filter,
+            "total": len(milestones),
+        },
         ensure_ascii=False,
         indent=2,
     )
@@ -2829,6 +3021,206 @@ Get database statistics: counts, projects, scopes, vector store size."""
 
 
 # ===================================================================
+# QUANTUM STORAGE TOOLS (experimental agent-native memory layer)
+# ===================================================================
+
+def _quantum():
+    """Lazy import so a quantum failure never blocks the rest of the server."""
+    from quantum_storage import quantum
+    return quantum
+
+
+def _maybe_trigger_dream():
+    """If enough agent writes accumulated, run a dream pass in the BACKGROUND
+    (on the HTTP loop) so the write call returns immediately."""
+    if not (config.enable_quantum and config.dream_enabled):
+        return
+    try:
+        q = _quantum()
+        if not q.due_for_dream(config.dream_every_writes):
+            return
+        # Reset now so concurrent writes don't queue multiple dream passes.
+        q.reset_write_counter()
+    except Exception as e:
+        logger.warning("Dream trigger check failed: %s", e)
+        return
+
+    async def _run():
+        try:
+            from quantum_storage import quantum
+            root = _resolve_project_root()
+            project = root.name if root else None
+            loop = asyncio.get_event_loop()
+            report = await loop.run_in_executor(None, lambda: quantum.dream(project))
+            logger.info("Dream (write-count trigger): %s", report)
+        except Exception as e:
+            logger.error("Write-triggered dream failed: %s", e)
+
+    # Fall back to a thread if the HTTP loop isn't running (UI/webhook disabled).
+    if not _schedule_on_http_loop(_run()):
+        try:
+            from quantum_storage import quantum
+            root = _resolve_project_root()
+            project = root.name if root else None
+            threading.Thread(
+                target=lambda: quantum.dream(project),
+                daemon=True, name="memorystar-dream",
+            ).start()
+        except Exception as e:
+            logger.error("Fallback dream thread failed: %s", e)
+
+
+@mcp.tool()
+def quantum_write(
+    summary: str,
+    body: str = "",
+    project: str = "default",
+    type: str = "note",
+    sub: str = "",
+    tags: str = "",
+    salience: float = 1.0,
+    confidence: float = 1.0,
+    source: str = "agent",
+    supersedes: str = "",
+) -> str:
+    """
+    Append one atomic record to QuantumStorage (experimental agent-native memory).
+
+    Unlike memory_save, this is an APPEND-ONLY event log: to revise a record,
+    pass supersedes=<old-id> instead of editing. Records are embedding-indexed
+    and periodically consolidated by the "dream" optimizer.
+
+    Args:
+        summary:    <=160 char headline (lexical + semantic anchor). Required.
+        body:       Detailed natural-language content (embedding fuel).
+        project:    Project name.
+        type:       ev | dec | fact | bug | task | file | note | sum
+        sub:        Free subtype, e.g. "arch", "build", "ui".
+        tags:       Space-separated tags.
+        salience:   Importance 0..5 (decays over time, boosted on read).
+        confidence: 0..1.
+        source:     agent | tool:<name> | inferred | user.
+        supersedes: id of a record this one replaces (old flips to state 'sup').
+    """
+    if not config.enable_quantum:
+        return _disabled("quantum")
+    try:
+        rec = _quantum().write(
+            summary=summary, body=body, project=project, type=type, sub=sub,
+            tags=tags.split() if tags else [], salience=salience,
+            confidence=confidence, source=source, supersedes=supersedes,
+        )
+        _maybe_trigger_dream()
+        return json.dumps(rec, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"quantum_write failed: {e}"}, ensure_ascii=False)
+
+
+@mcp.tool()
+def quantum_read(record_id: str) -> str:
+    """
+    Read one QuantumStorage record by id. Reading boosts its salience
+    (recall strengthens memory). Returns the record with its outgoing edges.
+    """
+    if not config.enable_quantum:
+        return _disabled("quantum")
+    try:
+        rec = _quantum().read(record_id)
+        if rec is None:
+            return json.dumps({"error": f"record not found: {record_id}"})
+        return json.dumps(rec, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"quantum_read failed: {e}"}, ensure_ascii=False)
+
+
+@mcp.tool()
+def quantum_search(
+    query: str,
+    mode: str = "combined",
+    project: Optional[str] = None,
+    type: Optional[str] = None,
+    include_forgotten: bool = False,
+    limit: int = 10,
+) -> str:
+    """
+    Search QuantumStorage. mode = "semantic" (vector) | "text" (lexical) |
+    "combined". Optionally filter by project/type. Forgotten (state 'drop')
+    records are excluded unless include_forgotten=True.
+    """
+    if not config.enable_quantum:
+        return _disabled("quantum")
+    try:
+        results = _quantum().search(
+            query=query, mode=mode, project=project, type=type,
+            include_forgotten=include_forgotten, limit=limit,
+        )
+        return json.dumps({"results": results, "total": len(results)}, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"quantum_search failed: {e}"}, ensure_ascii=False)
+
+
+@mcp.tool()
+def quantum_dream(
+    project: Optional[str] = None,
+    cluster_threshold: float = 0.82,
+    min_cluster: int = 3,
+) -> str:
+    """
+    Run a "dream" consolidation pass over QuantumStorage: decay stale salience,
+    cluster related memories, synthesize insight records, strengthen Hebbian
+    links, and forget low-value episodics. Returns a report of what changed.
+
+    Safe to run on demand; the server also runs it periodically when
+    MEMORYSTAR_DREAM_ENABLED=1.
+    """
+    if not config.enable_quantum:
+        return _disabled("quantum")
+    try:
+        report = _quantum().dream(
+            project=project, cluster_threshold=cluster_threshold, min_cluster=min_cluster,
+        )
+        return json.dumps(report, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"quantum_dream failed: {e}"}, ensure_ascii=False)
+
+
+@mcp.tool()
+def quantum_reindex() -> str:
+    """Rebuild the QuantumStorage SQLite + vector indexes from the binary log
+    (the source of truth). Use after corruption or manual log edits."""
+    if not config.enable_quantum:
+        return _disabled("quantum")
+    try:
+        return json.dumps(_quantum().reindex(), ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"quantum_reindex failed: {e}"}, ensure_ascii=False)
+
+
+@mcp.tool()
+def quantum_stats() -> str:
+    """QuantumStorage stats: record counts by type/state, edges, vectors,
+    binary log size."""
+    if not config.enable_quantum:
+        return _disabled("quantum")
+    try:
+        return json.dumps(_quantum().stats(), ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"quantum_stats failed: {e}"}, ensure_ascii=False)
+
+
+@mcp.tool()
+def quantum_spec() -> str:
+    """Return the full QuantumStorage specification (format, operations, dream
+    optimization). Read this once to understand how to use the quantum_* tools."""
+    if not config.enable_quantum:
+        return _disabled("quantum")
+    try:
+        return _quantum().spec()
+    except Exception as e:
+        return json.dumps({"error": f"quantum_spec failed: {e}"}, ensure_ascii=False)
+
+
+# ===================================================================
 # CONTEXT MONITORING TOOL
 # ===================================================================
 
@@ -2890,7 +3282,339 @@ def memory_context_check(
             result.get("id"),
         )
 
+    # Periodic update notification: piggy-backs on the summary/context hook so
+    # the developer is told about a newer MemoryStar at most once per interval.
+    if config.update_check_enabled:
+        try:
+            upd = _do_update_check(force=False)
+            if upd.get("update_available"):
+                response["memorystar_update"] = {
+                    "current_version": upd.get("current_version"),
+                    "latest_version": upd.get("latest_version"),
+                    "message": (
+                        f"MemoryStar {upd.get('latest_version')} is available "
+                        f"(you have {upd.get('current_version')}). "
+                        f"Run memory_update_memorystar(confirm=true) to update "
+                        f"(your database is never touched)."
+                    ),
+                }
+        except Exception as e:
+            logger.debug("Update check during context_check failed: %s", e)
+
     return json.dumps(response, ensure_ascii=False, indent=2)
+
+
+# ===================================================================
+# SELF-UPDATE / VERSION CHECK
+# ===================================================================
+# Checks https://github.com/<repo> for a newer MemoryStar and updates the
+# runtime CODE files in place. The database (data/) and venv (.venv/) are NEVER
+# touched - the update only refreshes a fixed allowlist of source files.
+
+import urllib.request
+import urllib.error
+
+# The ONLY files the updater may overwrite. Note the deliberate absence of any
+# data/ or .venv/ path - the database can never be reached from here.
+_UPDATE_FILE_ALLOWLIST = (
+    "server.py",
+    "database.py",
+    "config.py",
+    "quantum_storage.py",
+    "ui.html",
+    "requirements.txt",
+)
+
+
+def _parse_semver(text: str) -> tuple:
+    """Parse 'x.y.z' (ignoring any leading 'v') into a comparable tuple."""
+    if not text:
+        return (0, 0, 0)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    if not m:
+        return (0, 0, 0)
+    return tuple(int(g) for g in m.groups())
+
+
+def _extract_changelog_version(changelog_text: str) -> str:
+    """Return the newest version from a Keep-a-Changelog style file."""
+    m = re.search(r"##\s*\[?(\d+\.\d+\.\d+)\]?", changelog_text)
+    return m.group(1) if m else ""
+
+
+def _github_raw_url(rel_path: str) -> str:
+    repo = config.update_repo.strip().strip("/")
+    branch = config.update_branch.strip() or "main"
+    return f"https://raw.githubusercontent.com/{repo}/{branch}/{rel_path}"
+
+
+def _http_get_text(url: str, timeout: float = 8.0) -> Optional[str]:
+    """GET a text resource. Returns None on any network/HTTP failure."""
+    req = urllib.request.Request(url, headers={"User-Agent": "MemoryStar-Updater"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as e:
+        logger.debug("HTTP GET failed for %s: %s", url, e)
+        return None
+
+
+def _http_get_bytes(url: str, timeout: float = 20.0) -> Optional[bytes]:
+    req = urllib.request.Request(url, headers={"User-Agent": "MemoryStar-Updater"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as e:
+        logger.debug("HTTP GET (bytes) failed for %s: %s", url, e)
+        return None
+
+
+def _resolve_runtime_dir() -> Path:
+    """Directory that holds the runtime code files (server.py, ui.html, ...)."""
+    env_runtime = (config.runtime_dir or os.environ.get("MEMORYSTAR_RUNTIME_DIR", "")).strip()
+    if env_runtime and Path(env_runtime).is_dir():
+        return Path(env_runtime).resolve()
+    return Path(__file__).resolve().parent
+
+
+def _update_cache_path() -> Path:
+    return Path(config.data_dir) / ".update_check.json"
+
+
+def _read_update_cache() -> dict:
+    try:
+        p = _update_cache_path()
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug("Could not read update cache: %s", e)
+    return {}
+
+
+def _write_update_cache(data: dict) -> None:
+    try:
+        Path(config.data_dir).mkdir(parents=True, exist_ok=True)
+        _update_cache_path().write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        logger.debug("Could not write update cache: %s", e)
+
+
+def _do_update_check(force: bool = False) -> dict:
+    """Compare the local version against the remote CHANGELOG. Rate-limited via
+    a small cache file in data/ so summaries don't hit the network every time.
+    Never raises - returns a dict describing the result.
+    """
+    current = config.version
+    now = datetime.now(timezone.utc)
+    cache = _read_update_cache()
+
+    if not force and cache.get("checked_at"):
+        try:
+            last = datetime.fromisoformat(cache["checked_at"])
+            age_h = (now - last).total_seconds() / 3600.0
+            if age_h < max(0.0, config.update_check_interval_hours):
+                cache["from_cache"] = True
+                cache["current_version"] = current
+                cache["update_available"] = _parse_semver(
+                    cache.get("latest_version", "")
+                ) > _parse_semver(current)
+                return cache
+        except Exception:
+            pass
+
+    changelog_url = _github_raw_url("CHANGELOG.md")
+    text = _http_get_text(changelog_url)
+    if text is None:
+        result = {
+            "status": "check_failed",
+            "current_version": current,
+            "latest_version": cache.get("latest_version"),
+            "update_available": False,
+            "reason": "Could not reach GitHub (offline or blocked).",
+            "checked_at": now.isoformat(),
+            "from_cache": False,
+        }
+        # Keep the previous successful info but stamp the attempt time.
+        merged = {**cache, **result}
+        _write_update_cache(merged)
+        return merged
+
+    latest = _extract_changelog_version(text)
+    update_available = _parse_semver(latest) > _parse_semver(current)
+    result = {
+        "status": "ok",
+        "current_version": current,
+        "latest_version": latest,
+        "update_available": update_available,
+        "repo": config.update_repo,
+        "branch": config.update_branch,
+        "source": "CHANGELOG.md",
+        "checked_at": now.isoformat(),
+        "from_cache": False,
+    }
+    _write_update_cache(result)
+    if update_available:
+        logger.info(
+            "MemoryStar update available: %s -> %s (repo %s)",
+            current, latest, config.update_repo,
+        )
+    return result
+
+
+@mcp.tool()
+def memory_check_update(force: bool = False) -> str:
+    """
+    Check whether a newer MemoryStar version is published on GitHub.
+
+    Compares the local version (config.MEMORYSTAR_VERSION) against the newest
+    entry in the remote CHANGELOG.md on the configured repo/branch
+    (default: ussdeveloper/memory-star @ main). Result is cached in
+    data/.update_check.json and refreshed at most once per
+    MEMORYSTAR_UPDATE_CHECK_INTERVAL_HOURS (default 24h) unless force=True.
+
+    This is read-only - it never modifies the project or the database.
+
+    Args:
+        force: Bypass the cache and query GitHub immediately.
+
+    Returns:
+        JSON: {status, current_version, latest_version, update_available,
+               repo, branch, checked_at, from_cache}.
+    """
+    return json.dumps(_do_update_check(force=force), ensure_ascii=False, indent=2)
+
+
+def _perform_update(runtime_dir: Path) -> dict:
+    """Download the allowlisted code files from GitHub and replace them in
+    runtime_dir. Writes a .bak of each replaced file. NEVER touches data/ or
+    .venv/. Returns a summary dict.
+    """
+    updated, skipped, failed = [], [], []
+    requirements_changed = False
+
+    for fname in _UPDATE_FILE_ALLOWLIST:
+        # Hard safety: only ever a flat code file inside the runtime dir.
+        if "/" in fname or "\\" in fname or fname in (".", ".."):
+            skipped.append({"file": fname, "reason": "invalid name"})
+            continue
+        dest = (runtime_dir / fname).resolve()
+        # Refuse to write anywhere under a data/ or .venv/ directory.
+        parts = {p.lower() for p in dest.parts}
+        if "data" in parts or ".venv" in parts:
+            skipped.append({"file": fname, "reason": "protected path"})
+            continue
+
+        data = _http_get_bytes(_github_raw_url(fname))
+        if data is None:
+            failed.append({"file": fname, "reason": "download failed"})
+            continue
+
+        try:
+            old = dest.read_bytes() if dest.is_file() else b""
+            if old == data:
+                skipped.append({"file": fname, "reason": "unchanged"})
+                continue
+            if fname == "requirements.txt" and old != data:
+                requirements_changed = True
+            if dest.is_file():
+                dest.with_suffix(dest.suffix + ".bak").write_bytes(old)
+            tmp = dest.with_suffix(dest.suffix + ".new")
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+            updated.append(fname)
+        except Exception as e:
+            failed.append({"file": fname, "reason": str(e)})
+
+    return {
+        "updated": updated,
+        "skipped": skipped,
+        "failed": failed,
+        "requirements_changed": requirements_changed,
+    }
+
+
+@mcp.tool()
+def memory_update_memorystar(confirm: bool = False, project_path: str = "") -> str:
+    """
+    Update MemoryStar's runtime CODE to the latest version from GitHub.
+
+    SAFETY: this NEVER touches your database (data/) or virtualenv (.venv/).
+    Only a fixed allowlist of source files is refreshed (server.py, database.py,
+    config.py, quantum_storage.py, ui.html, requirements.txt). A .bak copy of
+    each replaced file is kept.
+
+    DEVELOPER CONFIRMATION REQUIRED: the first call (confirm=False) only
+    PREVIEWS the update and returns what would change. You must call again with
+    confirm=true to actually apply it.
+
+    After updating, Reload the IDE window so the MCP server restarts on the new
+    code. If requirements changed, reinstall deps in the runtime venv (or run
+    the installer's Repair).
+
+    Args:
+        confirm:      Must be true to actually apply the update. False = preview.
+        project_path: Optional; reserved for resolving the runtime when not set
+                      via MEMORYSTAR_RUNTIME_DIR.
+
+    Returns:
+        JSON describing the preview or the applied update.
+    """
+    info = _do_update_check(force=True)
+    runtime_dir = _resolve_runtime_dir()
+
+    if info.get("status") == "check_failed":
+        return json.dumps({
+            "status": "check_failed",
+            "reason": info.get("reason"),
+            "current_version": info.get("current_version"),
+        }, ensure_ascii=False, indent=2)
+
+    if not info.get("update_available"):
+        return json.dumps({
+            "status": "up_to_date",
+            "current_version": info.get("current_version"),
+            "latest_version": info.get("latest_version"),
+            "message": "MemoryStar is already up to date.",
+        }, ensure_ascii=False, indent=2)
+
+    if not confirm:
+        return json.dumps({
+            "status": "confirmation_required",
+            "current_version": info.get("current_version"),
+            "latest_version": info.get("latest_version"),
+            "runtime_dir": str(runtime_dir),
+            "files_to_update": list(_UPDATE_FILE_ALLOWLIST),
+            "database_safety": "Your database (data/) and venv (.venv/) will NOT be touched.",
+            "action_required": (
+                "Review the change, then call "
+                "memory_update_memorystar(confirm=true) to apply. "
+                "Reload the IDE window afterwards."
+            ),
+        }, ensure_ascii=False, indent=2)
+
+    result = _perform_update(runtime_dir)
+    payload = {
+        "status": "updated" if result["updated"] else "no_changes_applied",
+        "from_version": info.get("current_version"),
+        "to_version": info.get("latest_version"),
+        "runtime_dir": str(runtime_dir),
+        **result,
+        "database_safety": "Database (data/) and venv (.venv/) were not touched.",
+        "next_step": "Reload the IDE window so the MCP server restarts on the new code.",
+    }
+    if result["requirements_changed"]:
+        venv_py = runtime_dir / ".venv" / "Scripts" / "python.exe"
+        payload["pip_update_needed"] = True
+        payload["pip_command"] = (
+            f'"{venv_py}" -m pip install -r "{runtime_dir / "requirements.txt"}"'
+        )
+    logger.info(
+        "Self-update applied: %s -> %s (%d files)",
+        info.get("current_version"), info.get("latest_version"), len(result["updated"]),
+    )
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 # ===================================================================
@@ -2951,16 +3675,48 @@ async def handle_webhook_stats(request: web.Request) -> web.Response:
 _UI_VERSION = "5"
 
 
+def _resolve_ui_html_path() -> Path:
+    """Locate ui.html next to the runtime (MCP cwd or MEMORYSTAR_RUNTIME_DIR)."""
+    import os as _os  # local import: must not rely on module-level import (old installs)
+
+    env_runtime = _os.environ.get("MEMORYSTAR_RUNTIME_DIR", "").strip()
+    candidates = [
+        Path(__file__).resolve().parent / "ui.html",
+    ]
+    if env_runtime:
+        candidates.append(Path(env_runtime) / "ui.html")
+    cwd_candidate = Path.cwd() / "ui.html"
+    if cwd_candidate not in candidates:
+        candidates.append(cwd_candidate)
+    for p in candidates:
+        if p.is_file():
+            return p
+    return candidates[0]
+
+
 async def handle_health(request: web.Request) -> web.Response:
     """HTTP GET /health"""
+    try:
+        ui_path = _resolve_ui_html_path()
+        ui_found = ui_path.is_file()
+        ui_str = str(ui_path)
+    except Exception as e:
+        ui_found = False
+        ui_str = f"resolve error: {e}"
     return web.json_response({
         "status": "ok",
         "server": "MemoryStar",
+        "version": config.version,
         "ui_version": _UI_VERSION,
+        "ui_port": config.ui_port,
+        "webhook_port": config.webhook_port,
+        "ui_html": ui_str,
+        "ui_html_found": ui_found,
         "api": ["stats", "tree", "browse", "overview", "graph", "search", "memory", "file", "save"],
         "http_loop_ready": _http_loop_ready.is_set(),
         "watchers_active": list(_watcher_tasks.keys()),
         "project_path": config.project_path or None,
+        "git_branch": _resolve_branch_for() or None,
     })
 
 
@@ -3021,43 +3777,86 @@ async def handle_flush_changes(request: web.Request) -> web.Response:
 
 def create_webhook_app() -> web.Application:
     app = web.Application()
+    _register_webhook_routes(app)
+    app.router.add_get("/health", handle_health)
+    return app
+
+
+def _register_webhook_routes(app: web.Application) -> None:
     app.router.add_post("/webhook/context", handle_webhook)
     app.router.add_post("/webhook/file-changed", handle_file_changed)
     app.router.add_post("/webhook/flush-changes", handle_flush_changes)
     app.router.add_get("/webhook/stats", handle_webhook_stats)
+
+
+def _register_ui_routes(app: web.Application) -> None:
+    app.router.add_get("/", handle_ui_index)
+    app.router.add_post("/api/search", handle_ui_search)
+    app.router.add_get("/api/stats", handle_ui_stats)
+    app.router.add_get("/api/graph", handle_ui_graph)
+    app.router.add_get("/api/tree", handle_ui_tree)
+    app.router.add_get("/api/overview", handle_ui_overview)
+    app.router.add_get("/api/browse", handle_ui_browse)
+    app.router.add_get("/api/memory/{id}", handle_ui_memory)
+    app.router.add_get("/api/file/{id}", handle_ui_file)
+    app.router.add_post("/api/save", handle_ui_save)
+
+
+def create_combined_app() -> web.Application:
+    """UI dashboard + webhooks on the same routes (works on UI and webhook ports)."""
+    app = web.Application()
+    _register_webhook_routes(app)
+    _register_ui_routes(app)
     app.router.add_get("/health", handle_health)
     return app
 
-async def run_webhook():
-    """Start the aiohttp webhook server in the background."""
-    app = create_webhook_app()
+
+async def run_http_servers():
+    """Bind the combined app on UI and webhook ports so / always works."""
+    if not config.webhook_enabled and not config.ui_enabled:
+        return
+    app = create_combined_app()
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, config.webhook_host, config.webhook_port)
-    await site.start()
-    logger.info(
-        "Webhook HTTP server listening on http://%s:%d",
-        config.webhook_host,
-        config.webhook_port,
-    )
-    logger.info("  POST /webhook/context       - receive context alerts")
-    logger.info("  POST /webhook/file-changed  - queue debounced file sync (Cursor hooks)")
-    logger.info("  POST /webhook/flush-changes - force immediate change processing")
-    logger.info("  GET  /webhook/stats          - database stats")
-    logger.info("  GET  /health                 - health check")
+    ports: list[int] = []
+    if config.ui_enabled:
+        ports.append(config.ui_port)
+    if config.webhook_enabled and config.webhook_port not in ports:
+        ports.append(config.webhook_port)
+    if not ports:
+        ports = [config.ui_port]
+    for port in ports:
+        site = web.TCPSite(runner, config.webhook_host, port)
+        await site.start()
+        logger.info(
+            "MemoryStar HTTP listening on http://%s:%d (UI + webhooks)",
+            config.webhook_host,
+            port,
+        )
+    try:
+        ui_path = _resolve_ui_html_path()
+        if not ui_path.is_file():
+            logger.error("ui.html NOT FOUND at %s - GET / will return 404", ui_path)
+        else:
+            logger.info("ui.html ready at %s", ui_path)
+    except Exception as e:
+        logger.error("ui.html startup check failed: %s", e)
+
+
+async def run_webhook():
+    """Deprecated: use run_http_servers(). Kept for compatibility."""
+    await run_http_servers()
 
 
 # ===================================================================
 # UI SERVER (VS Code-style dashboard on port 7988)
 # ===================================================================
 
-_UI_HTML_PATH = Path(__file__).parent / "ui.html"
-
-
 async def handle_ui_index(request: web.Request) -> web.Response:
     """Serve the MemoryStar UI dashboard."""
     try:
-        html = _UI_HTML_PATH.read_text(encoding="utf-8")
+        ui_path = _resolve_ui_html_path()
+        html = ui_path.read_text(encoding="utf-8")
         return web.Response(
             text=html,
             content_type="text/html",
@@ -3649,39 +4448,41 @@ async def handle_ui_file(request: web.Request) -> web.Response:
 
 
 def create_ui_app() -> web.Application:
-    """Create the UI aiohttp app."""
+    """Create the UI aiohttp app (legacy helper)."""
     app = web.Application()
-    app.router.add_get("/", handle_ui_index)
-    app.router.add_post("/api/search", handle_ui_search)
-    app.router.add_get("/api/stats", handle_ui_stats)
-    app.router.add_get("/api/graph", handle_ui_graph)
-    app.router.add_get("/api/tree", handle_ui_tree)
-    app.router.add_get("/api/overview", handle_ui_overview)
-    app.router.add_get("/api/browse", handle_ui_browse)
-    app.router.add_get("/api/memory/{id}", handle_ui_memory)
-    app.router.add_get("/api/file/{id}", handle_ui_file)
-    app.router.add_post("/api/save", handle_ui_save)
+    _register_ui_routes(app)
     app.router.add_get("/health", handle_health)
     return app
 
 
 async def run_ui_server():
-    """Start the UI HTTP server on the configured port (default 7988)."""
-    app = create_ui_app()
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, config.webhook_host, config.ui_port)
-    await site.start()
-    logger.info(
-        "UI dashboard listening on http://%s:%d",
-        config.webhook_host,
-        config.ui_port,
-    )
+    """Deprecated: use run_http_servers(). Kept for compatibility."""
+    await run_http_servers()
 
 
 # ===================================================================
 # MAIN ENTRY POINT
 # ===================================================================
+
+
+async def _dream_loop():
+    """Periodically run QuantumStorage 'dream' consolidation on the HTTP loop.
+    Project-focused: targets the configured project when one is set."""
+    interval = max(60.0, config.dream_interval)
+    # First pass is delayed so it never competes with startup bootstrap.
+    await asyncio.sleep(min(interval, 300.0))
+    while True:
+        try:
+            from quantum_storage import quantum
+
+            root = _resolve_project_root()
+            project = root.name if root else None
+            loop = asyncio.get_event_loop()
+            report = await loop.run_in_executor(None, lambda: quantum.dream(project))
+            logger.info("Dream consolidation: %s", report)
+        except Exception as e:
+            logger.error("Dream consolidation failed (loop continues): %s", e)
+        await asyncio.sleep(interval)
 
 
 def _start_http_servers():
@@ -3694,19 +4495,37 @@ def _start_http_servers():
         asyncio.set_event_loop(loop)
         _http_loop = loop
 
-        async def _startup():
-            if config.webhook_enabled:
-                await run_webhook()
-            if config.ui_enabled:
-                await run_ui_server()
-            await _auto_bootstrap()
+        async def _start_servers():
+            # One combined app on UI + webhook ports so GET / always works on the
+            # configured UI port even when only webhooks were expected there.
+            if config.webhook_enabled or config.ui_enabled:
+                try:
+                    await run_http_servers()
+                except Exception as e:
+                    logger.error("HTTP server failed to start: %s", e)
+
+        async def _bootstrap_safe():
+            # Runs after servers are live; never allowed to kill the loop.
+            try:
+                await _auto_bootstrap()
+            except Exception as e:
+                logger.error("Auto-bootstrap failed (servers stay up): %s", e)
 
         try:
-            loop.run_until_complete(_startup())
+            # Bind HTTP servers first, then keep the loop running forever so the
+            # UI/webhook stay responsive. Auto-bootstrap (project scan, embedding
+            # model download, watcher) runs as a background task and must not gate
+            # or crash the event loop.
+            loop.run_until_complete(_start_servers())
             _http_loop_ready.set()
+            loop.create_task(_bootstrap_safe())
+            if config.enable_quantum and config.dream_enabled:
+                loop.create_task(_dream_loop())
             loop.run_forever()
         except Exception as e:
             logger.error("HTTP server thread error: %s", e)
+        finally:
+            _http_loop_ready.set()
 
     t = threading.Thread(target=_run, daemon=True, name="memorystar-http")
     t.start()

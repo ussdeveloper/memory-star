@@ -8,12 +8,24 @@ import sys
 import urllib.error
 import urllib.request
 
-WEBHOOK_PORT = int(os.environ.get("MEMORYSTAR_WEBHOOK_PORT", "9120"))
 WEBHOOK_HOST = os.environ.get("MEMORYSTAR_WEBHOOK_HOST", "127.0.0.1")
 
 
+def _resolve_port(project_path: str) -> int:
+    """Per-project webhook port from .memorystar/runtime.json (falls back to env, then 9120)."""
+    if project_path:
+        runtime = os.path.join(project_path, ".memorystar", "runtime.json")
+        try:
+            with open(runtime, encoding="utf-8") as fh:
+                port = json.load(fh).get("webhook_port")
+                if port:
+                    return int(port)
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return int(os.environ.get("MEMORYSTAR_WEBHOOK_PORT", "9120"))
+
+
 def _extract_paths(payload: dict) -> tuple[str, str]:
-    """Best-effort path extraction from Cursor hook JSON."""
     file_path = (
         payload.get("file_path")
         or payload.get("path")
@@ -45,11 +57,10 @@ def main() -> int:
         print("{}")
         return 0
 
-    body = json.dumps(
-        {"project_path": project_path, "file_path": file_path}
-    ).encode("utf-8")
+    port = _resolve_port(project_path)
+    body = json.dumps({"project_path": project_path, "file_path": file_path}).encode("utf-8")
     req = urllib.request.Request(
-        f"http://{WEBHOOK_HOST}:{WEBHOOK_PORT}/webhook/file-changed",
+        f"http://{WEBHOOK_HOST}:{port}/webhook/file-changed",
         data=body,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -59,7 +70,6 @@ def main() -> int:
             json.loads(resp.read().decode("utf-8"))
         print("{}")
     except (urllib.error.URLError, TimeoutError, OSError):
-        # MCP server not running — fail open
         print("{}")
     return 0
 

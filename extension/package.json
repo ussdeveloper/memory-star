@@ -1,0 +1,36 @@
+{
+  "name": "memorystar-ui",
+  "displayName": "MemoryStar UI",
+  "description": "Toolbar button to open the MemoryStar dashboard in an editor tab",
+  "version": "1.0.0",
+  "publisher": "memorystar",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "memorystar.openUI",
+        "title": "Open MemoryStar UI",
+        "icon": "$(star-full)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "memorystar.openUI",
+          "when": "workspaceFolderCount > 0",
+          "group": "navigation@99"
+        }
+      ]
+    }
+  }
+}

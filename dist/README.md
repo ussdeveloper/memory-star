@@ -66,13 +66,22 @@ dist/
 ## Silent install (CLI)
 
 ```powershell
+# New install
 powershell -ExecutionPolicy Bypass -File MemoryStar-Setup.ps1 `
   -ProjectPath "C:\Projects\MyApp" `
   -Ide all `
   -Force
+
+# Repair broken install (old installer: wrong MCP paths, memorystar_data in root)
+powershell -ExecutionPolicy Bypass -File MemoryStar-Setup.ps1 `
+  -ProjectPath "C:\Projects\MyApp" `
+  -Repair `
+  -Force
 ```
 
-`-Ide`: `cursor` | `vscode` | `opencode` | `all`
+Interactive: run `MemoryStar-Setup.exe` and choose **[2] Repair existing installation**.
+
+`-Ide`: `cursor` | `vscode` | `opencode` | `all` (repair auto-detects from existing configs)
 
 ---
 

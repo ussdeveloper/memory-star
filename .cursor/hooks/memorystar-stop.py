@@ -8,8 +8,21 @@ import sys
 import urllib.error
 import urllib.request
 
-WEBHOOK_PORT = int(os.environ.get("MEMORYSTAR_WEBHOOK_PORT", "9120"))
 WEBHOOK_HOST = os.environ.get("MEMORYSTAR_WEBHOOK_HOST", "127.0.0.1")
+
+
+def _resolve_port(project_path: str) -> int:
+    """Per-project webhook port from .memorystar/runtime.json (falls back to env, then 9120)."""
+    if project_path:
+        runtime = os.path.join(project_path, ".memorystar", "runtime.json")
+        try:
+            with open(runtime, encoding="utf-8") as fh:
+                port = json.load(fh).get("webhook_port")
+                if port:
+                    return int(port)
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return int(os.environ.get("MEMORYSTAR_WEBHOOK_PORT", "9120"))
 
 
 def main() -> int:
@@ -32,9 +45,10 @@ def main() -> int:
     if not project_path:
         project_path = os.getcwd()
 
+    port = _resolve_port(project_path)
     body = json.dumps({"project_path": project_path}).encode("utf-8")
     req = urllib.request.Request(
-        f"http://{WEBHOOK_HOST}:{WEBHOOK_PORT}/webhook/flush-changes",
+        f"http://{WEBHOOK_HOST}:{port}/webhook/flush-changes",
         data=body,
         headers={"Content-Type": "application/json"},
         method="POST",

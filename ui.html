@@ -180,6 +180,15 @@ main{flex:1;display:flex;overflow:hidden;min-height:0;position:relative}
 .placeholder{flex:1;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;opacity:0.4;font-size:12px;line-height:1.6}
 
 footer{background:var(--bg2);border-top:1px solid var(--border);padding:4px 14px;font-size:10px;opacity:0.4;text-align:center;flex-shrink:0}
+.boot-overlay{position:fixed;inset:0;z-index:9999;background:var(--bg);display:flex;align-items:center;justify-content:center}
+.boot-overlay.hidden{display:none}
+.boot-card{background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:24px 28px;max-width:420px;text-align:center}
+.boot-card h2{color:var(--fg2);font-size:16px;margin-bottom:10px}
+.boot-card p{font-size:12px;line-height:1.55;opacity:0.9;margin-bottom:8px}
+.boot-hint{font-size:11px;opacity:0.55}
+.boot-card button{margin-top:12px;background:var(--accent);border:1px solid var(--accent);color:#fff;padding:6px 14px;border-radius:var(--radius);cursor:pointer;font-size:11px}
+.boot-card button:hover{filter:brightness(1.1)}
+.boot-card.err h2{color:var(--red)}
 </style>
 </head>
 <body>
@@ -290,7 +299,16 @@ footer{background:var(--bg2);border-top:1px solid var(--border);padding:4px 14px
   </aside>
 </main>
 
-<footer>MemoryStar MCP &copy; 2026 — <span id="port">7988</span> · UI v<span id="ui-build">5</span> · agent + auto-sync + watcher</footer>
+<footer>MemoryStar MCP &copy; 2026 — <span id="port">…</span> · UI v<span id="ui-build">5</span> · agent + auto-sync + watcher</footer>
+
+<div id="boot-overlay" class="boot-overlay">
+  <div class="boot-card">
+    <h2>MemoryStar</h2>
+    <p id="boot-msg">Connecting to server…</p>
+    <p class="boot-hint" id="boot-hint"></p>
+    <button type="button" id="boot-retry" onclick="retryBoot()">Retry</button>
+  </div>
+</div>
 
 <script>
 const SCOPES = ['architecture','api','dependencies','patterns','decisions','bugs','notes','file-structure','project-init','git-history','analytics','context-monitor','general'];
@@ -1153,24 +1171,76 @@ async function checkServerVersion() {
   } catch (e) { /* ignore */ }
 }
 
+function showBootError(msg, hint) {
+  const ov = document.getElementById('boot-overlay');
+  const card = ov?.querySelector('.boot-card');
+  if (!ov) return;
+  ov.classList.remove('hidden');
+  if (card) card.classList.add('err');
+  const m = document.getElementById('boot-msg');
+  const h = document.getElementById('boot-hint');
+  if (m) m.textContent = msg;
+  if (h) h.textContent = hint || '';
+}
+
+function hideBootOverlay() {
+  const ov = document.getElementById('boot-overlay');
+  if (ov) ov.classList.add('hidden');
+}
+
+function setPortLabel() {
+  const el = document.getElementById('port');
+  if (el) el.textContent = window.location.port || '7988';
+}
+
+let bootReady = false;
+
+async function retryBoot() {
+  const ov = document.getElementById('boot-overlay');
+  const card = ov?.querySelector('.boot-card');
+  if (card) card.classList.remove('err');
+  document.getElementById('boot-msg').textContent = 'Connecting to server…';
+  document.getElementById('boot-hint').textContent = '';
+  await init();
+}
+
 async function init() {
+  setPortLabel();
   const browseBtn = document.getElementById('btn-browse');
   if (browseBtn && /[ąćęłńóśźż]/i.test(browseBtn.textContent)) {
     location.reload();
     return;
   }
-  initResizers();
-  window.addEventListener('resize', resizeCanvas);
+  try {
+    await apiJson('/health');
+  } catch (e) {
+    const port = window.location.port || '7988';
+    showBootError(
+      'Cannot reach MemoryStar server on port ' + port + '.',
+      'Enable memorystar MCP in Cursor, then Reload Window (Ctrl+Shift+P). Open the URL from .memorystar/runtime.json or MemoryStar UI.url.'
+    );
+    setLiveStatus('offline');
+    return;
+  }
+  hideBootOverlay();
+  if (!bootReady) {
+    bootReady = true;
+    initResizers();
+    window.addEventListener('resize', resizeCanvas);
+    setInterval(loadStats, 12000);
+    setInterval(async() => { await loadBrowse(); await loadGraph(); }, 30000);
+  }
   await checkServerVersion();
   await loadStats();
   await loadOverview();
   await loadBrowse();
   await loadGraph();
   tick();
-  setInterval(loadStats, 12000);
-  setInterval(async() => { await loadBrowse(); await loadGraph(); }, 30000);
 }
-init();
+init().catch(e => {
+  console.error('init failed:', e);
+  showBootError('UI failed to start: ' + errMsg(e), 'Reload Window in Cursor (Ctrl+Shift+P).');
+});
 </script>
 </body>
 </html>

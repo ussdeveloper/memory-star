@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS progress_log (
     status        TEXT NOT NULL DEFAULT 'in-progress', -- started, in-progress, completed, blocked, abandoned
     category      TEXT NOT NULL DEFAULT 'general',   -- feature, fix, refactor, docs, test, infra
     description   TEXT NOT NULL DEFAULT '',
+    branch        TEXT NOT NULL DEFAULT '',          -- git branch the task belongs to (empty = any/unknown)
     started_at    TEXT,
     completed_at  TEXT,
     created_at    TEXT NOT NULL,
@@ -156,6 +157,17 @@ CREATE TABLE IF NOT EXISTS progress_log (
 
 CREATE INDEX IF NOT EXISTS idx_progress_project ON progress_log(project);
 CREATE INDEX IF NOT EXISTS idx_progress_status ON progress_log(status);
+CREATE INDEX IF NOT EXISTS idx_progress_branch ON progress_log(project, branch);
+
+-- Per-project git branch state - lets MemoryStar notice branch switches
+CREATE TABLE IF NOT EXISTS branch_state (
+    project         TEXT PRIMARY KEY,
+    current_branch  TEXT NOT NULL DEFAULT '',
+    previous_branch TEXT NOT NULL DEFAULT '',
+    head_commit     TEXT NOT NULL DEFAULT '',
+    switched_at     TEXT,                            -- last time the branch actually changed
+    updated_at      TEXT NOT NULL
+);
 
 -- Changelog / version tracking - what changed, when, and why
 CREATE TABLE IF NOT EXISTS changelog (
@@ -212,8 +224,22 @@ class MemoryStarDB:
         self._sqlite.execute("PRAGMA journal_mode=WAL;")
         self._sqlite.execute("PRAGMA foreign_keys=ON;")
         self._sqlite.executescript(SCHEMA_SQL)
+        self._migrate_schema()
         self._sqlite.commit()
         logger.info("SQLite ready at %s", path)
+
+    def _migrate_schema(self):
+        """Idempotent migrations for databases created by older versions."""
+        # progress_log.branch was added for per-branch task tracking.
+        cols = {r["name"] for r in self._sqlite.execute("PRAGMA table_info(progress_log)").fetchall()}
+        if "branch" not in cols:
+            self._sqlite.execute(
+                "ALTER TABLE progress_log ADD COLUMN branch TEXT NOT NULL DEFAULT ''"
+            )
+            self._sqlite.execute(
+                "CREATE INDEX IF NOT EXISTS idx_progress_branch ON progress_log(project, branch)"
+            )
+            logger.info("Migrated progress_log: added 'branch' column")
 
     def _init_chroma(self):
         self._chroma_client = chromadb.PersistentClient(path=config.chroma_path)
@@ -815,6 +841,7 @@ class MemoryStarDB:
         status: str = "in-progress",
         category: str = "general",
         description: str = "",
+        branch: str = "",
     ) -> dict:
         """Add a new progress milestone."""
         pid = str(uuid.uuid4())
@@ -829,9 +856,9 @@ class MemoryStarDB:
 
         self.sqlite.execute(
             """INSERT INTO progress_log(id, project, milestone, status, category, description,
-               started_at, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (pid, project, milestone, status, category, description, now, now, now),
+               branch, started_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (pid, project, milestone, status, category, description, branch or "", now, now, now),
         )
         self.sqlite.commit()
         return self._progress_row_to_dict(pid)
@@ -859,6 +886,7 @@ class MemoryStarDB:
         status: Optional[str] = None,
         category: Optional[str] = None,
         limit: int = 50,
+        branch: Optional[str] = None,
     ) -> list[dict]:
         """List milestones for a project, optionally filtered."""
         conds = ["project = ?"]
@@ -869,6 +897,9 @@ class MemoryStarDB:
         if category:
             conds.append("category = ?")
             params.append(category)
+        if branch is not None:
+            conds.append("branch = ?")
+            params.append(branch)
         rows = self.sqlite.execute(
             f"SELECT * FROM progress_log WHERE {' AND '.join(conds)} ORDER BY updated_at DESC LIMIT ?",
             params + [limit],
@@ -897,6 +928,67 @@ class MemoryStarDB:
         if row is None:
             return {}
         return dict(row)
+
+    def progress_branch_counts(self, project: str, open_only: bool = True) -> list[dict]:
+        """Open-task counts grouped by branch (used for branch-switch awareness)."""
+        sql = "SELECT branch, COUNT(*) as cnt FROM progress_log WHERE project=?"
+        params: list = [project]
+        if open_only:
+            sql += " AND status IN ('started','in-progress','blocked')"
+        sql += " GROUP BY branch ORDER BY cnt DESC"
+        rows = self.sqlite.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- git branch state (per-project) ----
+
+    def branch_get_state(self, project: str) -> Optional[dict]:
+        """Return the last recorded branch state for a project (or None)."""
+        row = self.sqlite.execute(
+            "SELECT * FROM branch_state WHERE project=?", (project,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def branch_record(self, project: str, current_branch: str, head_commit: str = "") -> dict:
+        """Upsert the current branch for a project and detect switches.
+
+        Returns a dict with keys: current_branch, previous_branch, switched (bool),
+        first_seen (bool), switched_at.
+        """
+        now = _now_iso()
+        prev = self.branch_get_state(project)
+        if prev is None:
+            self.sqlite.execute(
+                """INSERT INTO branch_state(project, current_branch, previous_branch,
+                   head_commit, switched_at, updated_at)
+                   VALUES (?, ?, '', ?, ?, ?)""",
+                (project, current_branch, head_commit, now, now),
+            )
+            self.sqlite.commit()
+            return {
+                "current_branch": current_branch,
+                "previous_branch": "",
+                "switched": False,
+                "first_seen": True,
+                "switched_at": now,
+            }
+
+        old_branch = prev["current_branch"]
+        switched = bool(current_branch) and current_branch != old_branch
+        switched_at = now if switched else prev["switched_at"]
+        previous_branch = old_branch if switched else prev["previous_branch"]
+        self.sqlite.execute(
+            """UPDATE branch_state SET current_branch=?, previous_branch=?,
+               head_commit=?, switched_at=?, updated_at=? WHERE project=?""",
+            (current_branch, previous_branch, head_commit, switched_at, now, project),
+        )
+        self.sqlite.commit()
+        return {
+            "current_branch": current_branch,
+            "previous_branch": previous_branch,
+            "switched": switched,
+            "first_seen": False,
+            "switched_at": switched_at,
+        }
 
     # ---- changelog / version tracking ----
 

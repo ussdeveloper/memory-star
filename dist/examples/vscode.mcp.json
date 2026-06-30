@@ -2,7 +2,7 @@
   "servers": {
     "memorystar": {
       "command": "YOUR_PROJECT/.memorystar/.venv/Scripts/python.exe",
-      "args": ["-u", "server.py"],
+      "args": ["-u", "YOUR_PROJECT/.memorystar/server.py"],
       "cwd": "YOUR_PROJECT/.memorystar",
       "env": {
         "MEMORYSTAR_DATA_DIR": "YOUR_PROJECT/.memorystar/data",

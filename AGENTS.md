@@ -68,6 +68,39 @@ memory_update_file_structure(project_path=".", max_files=200)
 ```
 Detects changes via SHA256 hashes and updates only what changed.
 
+### Branch Awareness and Per-Branch Tasks
+
+Tasks (progress milestones) are tied to the **git branch** they were created on,
+so context survives branch switches.
+
+**At the start of a session, and after any `git checkout` / branch switch**, call:
+```
+memory_git_branch_status(project_path=".")
+```
+It returns the current branch, whether a switch happened since last time
+(`switched: true`, plus `previous_branch`), and the OPEN tasks recorded for the
+active branch (`open_tasks_on_branch`) so you instantly know what was in flight.
+
+- `memory_track_progress(...)` auto-tags the task with the current branch
+  (pass `branch="-"` for a branch-agnostic task, or an explicit branch name).
+- `memory_get_progress(project_name, branch="current")` shows only the active
+  branch's tasks; `open_by_branch` lists open-task counts across all branches.
+
+On startup (auto-sync), the server records the current branch automatically and
+logs any switch — but explicitly calling `memory_git_branch_status` keeps you
+aligned mid-session.
+
+### Keeping MemoryStar Up To Date
+
+MemoryStar can self-update from GitHub:
+- `memory_check_update()` — read-only check for a newer version (cached ~24h).
+  A `memorystar_update` notice also surfaces automatically inside
+  `memory_context_check` during summaries.
+- `memory_update_memorystar(confirm=true)` — applies the update. The first call
+  (`confirm=false`) only PREVIEWS. **Developer confirmation is required.** The
+  update refreshes code files only and **never touches the database (`data/`)
+  or venv (`.venv/`)**. Reload the IDE window afterwards.
+
 ### Automatic File Sync (no agent action needed)
 
 When configured with `MEMORYSTAR_AUTO_WATCH=1` and `MEMORYSTAR_WEBHOOK_ENABLED=1`:

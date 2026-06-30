@@ -13,6 +13,12 @@ from pathlib import Path
 from dataclasses import dataclass, field
 
 
+# Canonical MemoryStar version. Keep in sync with the installer
+# ($script:InstallerVersion in dist/MemoryStar-Setup.ps1) and the top
+# CHANGELOG.md entry - the update checker compares against the remote CHANGELOG.
+MEMORYSTAR_VERSION = "1.7.0"
+
+
 @dataclass
 class Config:
     # ---- paths ----
@@ -103,6 +109,26 @@ class Config:
         default_factory=lambda: os.environ.get("MEMORYSTAR_ENABLE_TRENDS", "1") == "1"
     )
 
+    # ---- QuantumStorage (experimental agent-native memory layer) ----
+    enable_quantum: bool = field(
+        default_factory=lambda: os.environ.get("MEMORYSTAR_ENABLE_QUANTUM", "1") == "1"
+    )
+    # Periodic "dream" consolidation run on the HTTP background loop.
+    dream_enabled: bool = field(
+        default_factory=lambda: os.environ.get("MEMORYSTAR_DREAM_ENABLED", "1") == "1"
+    )
+    dream_interval: float = field(
+        default_factory=lambda: float(
+            os.environ.get("MEMORYSTAR_DREAM_INTERVAL", "1800")  # seconds (30 min)
+        )
+    )
+    # Run a dream pass automatically after this many agent writes (0 = off).
+    dream_every_writes: int = field(
+        default_factory=lambda: int(
+            os.environ.get("MEMORYSTAR_DREAM_EVERY_WRITES", "100")
+        )
+    )
+
     # ---- automation (auto-sync / auto-watch on MCP startup) ----
     auto_sync: bool = field(
         default_factory=lambda: os.environ.get("MEMORYSTAR_AUTO_SYNC", "1") == "1"
@@ -130,6 +156,32 @@ class Config:
     )
     ui_port: int = field(
         default_factory=lambda: int(os.environ.get("MEMORYSTAR_UI_PORT", "7988"))
+    )
+
+    # ---- self-update / version checking ----
+    version: str = MEMORYSTAR_VERSION
+    # Runtime directory (where server.py/ui.html live). Set by the installer so
+    # the updater can refresh code files in place without touching data/.venv.
+    runtime_dir: str = field(
+        default_factory=lambda: os.environ.get("MEMORYSTAR_RUNTIME_DIR", "")
+    )
+    # GitHub repo to check for newer versions (owner/name) + branch.
+    update_repo: str = field(
+        default_factory=lambda: os.environ.get(
+            "MEMORYSTAR_UPDATE_REPO", "ussdeveloper/memory-star"
+        )
+    )
+    update_branch: str = field(
+        default_factory=lambda: os.environ.get("MEMORYSTAR_UPDATE_BRANCH", "main")
+    )
+    # Periodic update notification (during summaries / context checks).
+    update_check_enabled: bool = field(
+        default_factory=lambda: os.environ.get("MEMORYSTAR_UPDATE_CHECK", "1") == "1"
+    )
+    update_check_interval_hours: float = field(
+        default_factory=lambda: float(
+            os.environ.get("MEMORYSTAR_UPDATE_CHECK_INTERVAL_HOURS", "24")
+        )
     )
 
     # ---- quotas (0 = unlimited) ----

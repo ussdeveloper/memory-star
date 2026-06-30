@@ -1,0 +1,50 @@
+---
+description: Always rebuild the installer after changing installer/runtime source files
+alwaysApply: true
+---
+
+# Rebuild the installer after changes
+
+When you change any file that is part of what the installer ships or installs,
+you MUST rebuild the installer afterwards so the EXE/zip stay in sync with source.
+
+## Trigger files
+
+Rebuild if you edit any of these (or their copies under `dist/`):
+
+- `dist/MemoryStar-Setup.ps1`, `dist/MemoryStar-Setup.bat`, `dist/setup_launcher.py`
+- `server.py`, `database.py`, `config.py`, `quantum_storage.py`, `ui.html`, `requirements.txt`
+- anything under `dist/install/` or `extension/`
+
+## How to rebuild
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "<repo>\dist\build.ps1"
+```
+
+This re-syncs the `dist/memorystar` payload, repackages the VSIX, and rebuilds the
+installer. `build.ps1` reads `$script:InstallerVersion` from `MemoryStar-Setup.ps1`
+and names artifacts accordingly.
+
+## Artifact naming (always versioned)
+
+Every build MUST produce version-stamped artifacts so downloads are self-identifying:
+
+- `MemoryStar-Setup-v<version>.exe` (canonical installer — always written)
+- `MemoryStar-Windows-v<version>.zip` (canonical package — always written)
+- `MemoryStar-Setup.exe` / `MemoryStar-Windows.zip` are unversioned aliases,
+  refreshed best-effort (skipped with a warning if locked by a running process).
+
+When pointing the user to the installer, refer them to the **versioned** file
+(`MemoryStar-Setup-v<version>.exe`), not the alias.
+
+## Rules
+
+- Bump `$script:InstallerVersion` in `MemoryStar-Setup.ps1` AND update the header
+  comment `# ... vX.Y.Z`, then add a `CHANGELOG.md` entry when behavior changes.
+- Keep `MemoryStar-Setup.ps1` **ASCII-only** (non-ASCII breaks PowerShell on some
+  Windows locales; `build.ps1` fails fast on this) and syntactically valid
+  (`build.ps1` runs an AST parse check before building).
+- After building, confirm the versioned EXE timestamp/size so the rebuild actually
+  succeeded.
+- Don't tell the user the installer is "built" unless `build.ps1` finished successfully.
